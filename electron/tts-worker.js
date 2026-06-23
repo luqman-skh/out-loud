@@ -193,22 +193,60 @@ const langsMap = {
     hi: "hi",
     it: "it",
     "pt-br": "pt-br",
+    ar: "ar",
 };
 function tokenize(phonemes) {
     const fallback_char = 16;
     return [...phonemes].map((char) => vocab[char] || fallback_char);
 }
-async function getModel(_id) {
-    // Only model_q8f16 is embedded
-    const modelPath = path.join(MODELS_DIR, "model_q8f16.onnx");
+function isPiperModel(voiceId) {
+    return voiceId.includes("kareem");
+}
+const cachedPiperConfigs = new Map();
+async function getPiperConfig(voiceId) {
+    const cached = cachedPiperConfigs.get(voiceId);
+    if (cached)
+        return cached;
+    const configPath = path.join(MODELS_DIR, `${voiceId}.onnx.json`);
+    const content = await fs.readFile(configPath, "utf-8");
+    const parsed = JSON.parse(content);
+    cachedPiperConfigs.set(voiceId, parsed);
+    return parsed;
+}
+function piperTokenize(phonemesStr, config) {
+    const tokens = [];
+    tokens.push(1); // BOS
+    for (const char of phonemesStr) {
+        tokens.push(0); // Pad
+        const ids = config.phoneme_id_map[char];
+        if (ids && ids.length > 0) {
+            tokens.push(...ids);
+        }
+    }
+    tokens.push(0); // Pad
+    tokens.push(2); // EOS
+    return tokens;
+}
+async function getModel(id) {
+    let modelPath = path.join(MODELS_DIR, `${id}.onnx`);
+    if (!existsSync(modelPath)) {
+        modelPath = path.join(MODELS_DIR, `${id}.bin`);
+    }
+    if (!existsSync(modelPath)) {
+        // Fallback to the default Kokoro model
+        modelPath = path.join(MODELS_DIR, "model_q8f16.onnx");
+    }
     const data = await fs.readFile(modelPath);
-    console.log("Loaded embedded model:", modelPath);
+    console.log("Loaded model:", modelPath);
     return new Uint8Array(data).buffer;
 }
 async function getVoiceFile(id) {
-    const voicePath = path.join(MODELS_DIR, `${id}.bin`);
+    let voicePath = path.join(MODELS_DIR, `${id}.onnx`);
+    if (!existsSync(voicePath)) {
+        voicePath = path.join(MODELS_DIR, `${id}.bin`);
+    }
     const data = await fs.readFile(voicePath);
-    console.log("Loaded embedded voice:", voicePath);
+    console.log("Loaded voice file:", voicePath);
     return new Uint8Array(data).buffer;
 }
 async function getShapedVoiceFile(id) {
@@ -382,7 +420,7 @@ function createPhonemeSubChunks(phonemes, tokensPerChunk) {
     }
     return chunks;
 }
-async function preprocessText(text, lang, tokensPerChunk) {
+async function preprocessText(text, lang, tokensPerChunk, isPiper = false, piperConfig) {
     const chunks = [];
     const sanitized = sanitizeText(text);
     const segments = segmentText(sanitized);
@@ -395,7 +433,7 @@ async function preprocessText(text, lang, tokensPerChunk) {
         const phonemized = await phonemize(segment, lang);
         const phonemizedChunks = createPhonemeSubChunks(phonemized, tokensPerChunk);
         for (const phonemeChunk of phonemizedChunks) {
-            const tokens = tokenize(phonemeChunk);
+            const tokens = isPiper && piperConfig ? piperTokenize(phonemeChunk, piperConfig) : tokenize(phonemeChunk);
             chunks.push({ type: "text", content: phonemeChunk, tokens });
         }
     }
@@ -458,6 +496,17 @@ function trimWaveform(waveform) {
 async function ensureSession(model, acceleration) {
     if (cachedSession && cachedModelId === model)
         return cachedSession;
+    if (cachedSession) {
+        try {
+            await cachedSession.release();
+            console.log("[Worker] Released previous ONNX session:", cachedModelId);
+        }
+        catch (e) {
+            console.warn("[Worker] Error releasing cached session:", e);
+        }
+        cachedSession = null;
+        cachedModelId = null;
+    }
     const modelBuffer = await getModel(model);
     const executionProviders = [];
     if (acceleration === "coreml")
@@ -470,14 +519,14 @@ async function ensureSession(model, acceleration) {
     cachedModelId = model;
     return session;
 }
-function buildUnits(text) {
+function buildUnits(text, sampleRate) {
     const segments = segmentText(sanitizeText(text));
     const units = [];
     for (const segment of segments) {
         if (isSilenceMarker(segment)) {
             units.push({
                 type: "silence",
-                silenceLength: Math.floor(extractSilenceDuration(segment) * SAMPLE_RATE),
+                silenceLength: Math.floor(extractSilenceDuration(segment) * sampleRate),
             });
         }
         else {
@@ -506,30 +555,18 @@ async function generateVoice(params) {
     if (params.speed < 0.1 || params.speed > 5) {
         throw new Error("Speed must be between 0.1 and 5");
     }
+    const voices = parseVoiceFormula(params.voiceFormula);
+    const primaryVoiceId = voices[0]?.voiceId;
+    const isPiper = isPiperModel(primaryVoiceId);
+    const piperConfig = isPiper ? await getPiperConfig(primaryVoiceId) : undefined;
+    const sampleRate = isPiper && piperConfig ? piperConfig.audio?.sample_rate || 22050 : SAMPLE_RATE;
     const tokensPerChunk = MODEL_CONTEXT_WINDOW - 2;
     // Split into units up front (cheap regex only); phonemize lazily while streaming.
-    const units = buildUnits(params.text);
+    const units = buildUnits(params.text, sampleRate);
     // Get or create ONNX session
-    let session;
-    if (cachedSession && cachedModelId === params.model) {
-        session = cachedSession;
-    }
-    else {
-        const modelBuffer = await getModel(params.model);
-        // Configure execution providers for GPU acceleration
-        const executionProviders = [];
-        if (params.acceleration === "coreml") {
-            executionProviders.push("coreml");
-        }
-        executionProviders.push("cpu");
-        session = await ort.InferenceSession.create(Buffer.from(modelBuffer), {
-            executionProviders,
-        });
-        cachedSession = session;
-        cachedModelId = params.model;
-    }
-    const voices = parseVoiceFormula(params.voiceFormula);
-    const combinedVoice = await combineVoices(voices);
+    const modelId = isPiper ? primaryVoiceId : params.model;
+    const session = await ensureSession(modelId, params.acceleration);
+    const combinedVoice = !isPiper ? await combineVoices(voices) : null;
     const lookAhead = LOOK_AHEAD_SIZES[params.acceleration] || 3;
     const totalChunks = units.length;
     if (totalChunks === 0) {
@@ -555,19 +592,40 @@ async function generateVoice(params) {
         const phonemized = await phonemize(unit.segment, params.lang);
         const parts = [];
         for (const phonemeChunk of createPhonemeSubChunks(phonemized, tokensPerChunk)) {
-            const tokens = tokenize(phonemeChunk);
+            const tokens = isPiper && piperConfig ? piperTokenize(phonemeChunk, piperConfig) : tokenize(phonemeChunk);
             if (tokens.length < 1)
                 continue;
-            const ref_s = combinedVoice[tokens.length - 1][0];
-            const paddedTokens = [0, ...tokens, 0];
-            const input_ids = new ort.Tensor("int64", BigInt64Array.from(paddedTokens.map(BigInt)), [
-                1,
-                paddedTokens.length,
-            ]);
-            const style = new ort.Tensor("float32", new Float32Array(ref_s), [1, ref_s.length]);
-            const speed = new ort.Tensor("float32", [1], [1]);
-            const result = await session.run({ input_ids, style, speed });
-            parts.push(trimWaveform(result.waveform.data));
+            if (isPiper) {
+                const input_ids = new ort.Tensor("int64", BigInt64Array.from(tokens.map(BigInt)), [
+                    1,
+                    tokens.length,
+                ]);
+                const input_lengths = new ort.Tensor("int64", BigInt64Array.from([BigInt(tokens.length)]), [
+                    1,
+                ]);
+                const noiseScale = piperConfig?.inference?.noise_scale ?? 0.667;
+                const lengthScale = piperConfig?.inference?.length_scale ?? 1.0;
+                const noiseW = piperConfig?.inference?.noise_w ?? 0.8;
+                const scales = new ort.Tensor("float32", Float32Array.from([noiseScale, lengthScale, noiseW]), [3]);
+                const result = await session.run({
+                    input: input_ids,
+                    input_lengths: input_lengths,
+                    scales: scales,
+                });
+                parts.push(trimWaveform(result.output.data));
+            }
+            else {
+                const ref_s = combinedVoice[tokens.length - 1][0];
+                const paddedTokens = [0, ...tokens, 0];
+                const input_ids = new ort.Tensor("int64", BigInt64Array.from(paddedTokens.map(BigInt)), [
+                    1,
+                    paddedTokens.length,
+                ]);
+                const style = new ort.Tensor("float32", new Float32Array(ref_s), [1, ref_s.length]);
+                const speed = new ort.Tensor("float32", [1], [1]);
+                const result = await session.run({ input_ids, style, speed });
+                parts.push(trimWaveform(result.waveform.data));
+            }
         }
         if (parts.length === 0)
             return { index: chunkIdx, waveform: new Float32Array(0) };
@@ -593,7 +651,7 @@ async function generateVoice(params) {
         while (nextToYield < totalChunks && completed[nextToYield]) {
             // Send chunk ready via IPC for streaming playback
             const waveform = results[nextToYield];
-            const wavBuffer = createWavBuffer(waveform, SAMPLE_RATE);
+            const wavBuffer = createWavBuffer(waveform, sampleRate);
             const base64 = Buffer.from(wavBuffer).toString("base64");
             parentPort?.postMessage({
                 requestId: reqId,
@@ -674,12 +732,18 @@ async function generateVoice(params) {
     // gigabytes, and no consumer uses this return value (all of them read the
     // per-chunk stream). Return a tiny empty buffer so the caller's promise
     // resolves and "tts:complete" fires.
-    return { buffer: createWavBuffer(new Float32Array(0), SAMPLE_RATE), mimeType: "audio/wav" };
+    return { buffer: createWavBuffer(new Float32Array(0), sampleRate), mimeType: "audio/wav" };
 }
 async function generateUnitsToStream(params, emit, isAborted) {
     const tokensPerChunk = MODEL_CONTEXT_WINDOW - 2;
-    const session = await ensureSession(params.model, params.acceleration);
-    const combinedVoice = await combineVoices(parseVoiceFormula(params.voiceFormula));
+    const voices = parseVoiceFormula(params.voiceFormula);
+    const primaryVoiceId = voices[0]?.voiceId;
+    const isPiper = isPiperModel(primaryVoiceId);
+    const piperConfig = isPiper ? await getPiperConfig(primaryVoiceId) : undefined;
+    const sampleRate = isPiper && piperConfig ? piperConfig.audio?.sample_rate || 22050 : SAMPLE_RATE;
+    const modelId = isPiper ? primaryVoiceId : params.model;
+    const session = await ensureSession(modelId, params.acceleration);
+    const combinedVoice = !isPiper ? await combineVoices(voices) : null;
     const lookAhead = LOOK_AHEAD_SIZES[params.acceleration] || 3;
     // Flatten all units into one ordered chunk list, tagged with unitId. A unit
     // that produces no audible chunks still gets a unitDone so the highlight can
@@ -688,13 +752,13 @@ async function generateUnitsToStream(params, emit, isAborted) {
     for (const unit of params.units) {
         if (isAborted())
             return;
-        const chunks = await preprocessText(unit.text, params.lang, tokensPerChunk);
+        const chunks = await preprocessText(unit.text, params.lang, tokensPerChunk, isPiper, piperConfig);
         const unitChunks = [];
         for (const chunk of chunks) {
             if (chunk.type === "silence") {
                 unitChunks.push({
                     type: "silence",
-                    silenceLength: Math.floor(chunk.durationSeconds * SAMPLE_RATE),
+                    silenceLength: Math.floor(chunk.durationSeconds * sampleRate),
                     unitId: unit.id,
                     isUnitEnd: false,
                 });
@@ -727,24 +791,47 @@ async function generateUnitsToStream(params, emit, isAborted) {
             return { index: idx, waveform: new Float32Array(pc.silenceLength) };
         }
         const tokens = pc.tokens;
-        const ref_s = combinedVoice[tokens.length - 1][0];
-        const paddedTokens = [0, ...tokens, 0];
-        const input_ids = new ort.Tensor("int64", BigInt64Array.from(paddedTokens.map(BigInt)), [
-            1,
-            paddedTokens.length,
-        ]);
-        const style = new ort.Tensor("float32", new Float32Array(ref_s), [1, ref_s.length]);
-        const speed = new ort.Tensor("float32", [1], [1]);
-        const result = await session.run({ input_ids, style, speed });
-        let waveform = result.waveform.data;
-        waveform = trimWaveform(waveform);
-        return { index: idx, waveform };
+        if (isPiper) {
+            const input_ids = new ort.Tensor("int64", BigInt64Array.from(tokens.map(BigInt)), [
+                1,
+                tokens.length,
+            ]);
+            const input_lengths = new ort.Tensor("int64", BigInt64Array.from([BigInt(tokens.length)]), [
+                1,
+            ]);
+            const noiseScale = piperConfig?.inference?.noise_scale ?? 0.667;
+            const lengthScale = piperConfig?.inference?.length_scale ?? 1.0;
+            const noiseW = piperConfig?.inference?.noise_w ?? 0.8;
+            const scales = new ort.Tensor("float32", Float32Array.from([noiseScale, lengthScale, noiseW]), [3]);
+            const result = await session.run({
+                input: input_ids,
+                input_lengths: input_lengths,
+                scales: scales,
+            });
+            let waveform = result.output.data;
+            waveform = trimWaveform(waveform);
+            return { index: idx, waveform };
+        }
+        else {
+            const ref_s = combinedVoice[tokens.length - 1][0];
+            const paddedTokens = [0, ...tokens, 0];
+            const input_ids = new ort.Tensor("int64", BigInt64Array.from(paddedTokens.map(BigInt)), [
+                1,
+                paddedTokens.length,
+            ]);
+            const style = new ort.Tensor("float32", new Float32Array(ref_s), [1, ref_s.length]);
+            const speed = new ort.Tensor("float32", [1], [1]);
+            const result = await session.run({ input_ids, style, speed });
+            let waveform = result.waveform.data;
+            waveform = trimWaveform(waveform);
+            return { index: idx, waveform };
+        }
     };
     const yieldReady = () => {
         while (nextToYield < total && completed[nextToYield]) {
             const pc = prepared[nextToYield];
             const waveform = results[nextToYield];
-            const wavBuffer = createWavBuffer(waveform, SAMPLE_RATE);
+            const wavBuffer = createWavBuffer(waveform, sampleRate);
             const base64 = Buffer.from(wavBuffer).toString("base64");
             emit({
                 requestId: params.requestId,

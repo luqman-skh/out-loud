@@ -379,6 +379,7 @@ function setSidebarWindow(open) {
 function getVoiceLang(voiceId) {
     const prefix = voiceId.substring(0, 2);
     const langMap = {
+        ar: "ar",
         af: "en-us",
         am: "en-us",
         bf: "en-gb",
@@ -400,6 +401,7 @@ function getVoiceLang(voiceId) {
 }
 function getVoicesList() {
     return [
+        { id: "ar_JO-kareem-medium", name: "Kareem", lang: "ar", engine: "kokoro" },
         { id: "af_heart", name: "Heart", lang: "en-us", engine: "kokoro" },
         { id: "af_bella", name: "Bella", lang: "en-us", engine: "kokoro" },
         { id: "am_michael", name: "Michael", lang: "en-us", engine: "kokoro" },

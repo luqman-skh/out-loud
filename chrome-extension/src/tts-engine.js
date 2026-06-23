@@ -31,6 +31,7 @@ const LANGS = {
   hi: { id: "hi", name: "Hindi", espeakId: "hi" },
   it: { id: "it", name: "Italian", espeakId: "it" },
   "pt-br": { id: "pt-br", name: "Portuguese (Brazil)", espeakId: "pt-br" },
+  ar: { id: "ar", name: "Arabic", espeakId: "ar" },
 };
 
 // Tokenizer vocabulary.
@@ -255,7 +256,8 @@ async function loadVoice(voiceId) {
     return cache.voices.get(voiceId);
   }
 
-  const url = `${DOWNLOAD_URL}/voices/${voiceId}.bin`;
+  const ext = voiceId === "ar_JO-kareem-medium" ? "onnx" : "bin";
+  const url = `${DOWNLOAD_URL}/voices/${voiceId}.${ext}`;
   const buffer = await downloadFile(url, `voice-${voiceId}`);
 
   const voiceArray = new Float32Array(buffer);
@@ -757,6 +759,7 @@ export function getVoices() {
       { id: "pf_dora", name: "Dora", gender: "Female" },
       { id: "pm_alex", name: "Alex", gender: "Male" },
     ],
+    ar: [{ id: "ar_JO-kareem-medium", name: "Kareem", gender: "Male" }],
   };
 }
 

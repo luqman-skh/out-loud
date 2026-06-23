@@ -84,4 +84,5 @@ const VOICES = {
     { id: "pm_alex", name: "Alex", gender: "Male" },
     { id: "pm_santa", name: "Santa", gender: "Male" },
   ],
+  ar: [{ id: "ar_JO-kareem-medium", name: "Kareem", gender: "Male" }],
 };

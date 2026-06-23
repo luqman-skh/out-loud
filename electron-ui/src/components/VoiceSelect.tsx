@@ -70,6 +70,7 @@ const VOICES: Record<string, { id: string; name: string }[]> = {
     { id: "zm_yunxia", name: "Yunxia" },
     { id: "zm_yunyang", name: "Yunyang" },
   ],
+  ar: [{ id: "ar_JO-kareem-medium", name: "Kareem" }],
 };
 
 const LANGUAGES = [
@@ -81,6 +82,7 @@ const LANGUAGES = [
   { value: "hi", label: "Hindi" },
   { value: "ja", label: "Japanese" },
   { value: "cmn", label: "Chinese" },
+  { value: "ar", label: "Arabic" },
 ];
 
 interface VoiceSelectProps {
